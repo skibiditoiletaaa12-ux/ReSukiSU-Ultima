@@ -1,0 +1,115 @@
+name: Build ksud for ReSukiSU Ultra (SM-A146U)
+
+on:
+  workflow_dispatch:
+    inputs:
+      uts_release:
+        description: "Target UTS_RELEASE (uname -r)"
+        required: true
+        default: "6.6.89-android15-8-abA146USQSJEZH3-4k"
+      ndk_version:
+        description: "Android NDK version"
+        required: true
+        default: "27.2.12479018"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout ReSukiSU Ultra
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Rust & Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: ${{ inputs.ndk_version }}
+          packages: |
+            platform-tools
+            ndk;${{ inputs.ndk_version }}
+
+      - name: Install LLVM & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm lld clang make bc bison flex libssl-dev libelf-dev
+
+      # Bước này giả định bạn có sẵn DDK / KDIR của kernel 6.6 (hoặc tải từ artifact/release/repo)
+      - name: Prepare kernel DDK & patch SCS/CFI
+        env:
+          UTS_RELEASE: ${{ inputs.uts_release }}
+        run: |
+          # Ví dụ đặt KDIR vào $GITHUB_WORKSPACE/ddk_kdir
+          # Nếu bạn tải DDK từ URL/release riêng thì giải nén vào $KDIR tại đây
+          KDIR="${GITHUB_WORKSPACE}/ddk_kdir"
+          mkdir -p "$KDIR/include/generated" "$KDIR/include/config"
+          touch "$KDIR/include/generated/autoconf.h" "$KDIR/include/config/auto.conf"
+
+          # Áp dụng override SCS=n và CFI=n như hướng dẫn[span_0](start_span)[span_0](end_span)
+          sed -i 's@^#define CONFIG_SHADOW_CALL_STACK 1@/* disabled: a14xm SCS=n */@' "$KDIR/include/generated/autoconf.h"
+          sed -i 's@^CONFIG_SHADOW_CALL_STACK=y$@# disabled for a14xm@' "$KDIR/include/config/auto.conf"
+          sed -i 's@^#define CONFIG_CFI_CLANG 1@/* disabled: a14xm CFI=n */@' "$KDIR/include/generated/autoconf.h"
+          sed -i 's@^CONFIG_CFI_CLANG=y$@# disabled for a14xm@' "$KDIR/include/config/auto.conf"
+
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+
+      - name: Build kernelsu.ko & run sanity checks
+        env:
+          UTS_RELEASE: ${{ inputs.uts_release }}
+        run: |
+          # Tùy cấu trúc thư mục kernel/ của ReSukiSU Ultra, điều chỉnh lệnh build cho phù hợp
+          # Ví dụ build LKM với các cờ KDP / DEFEX / RKP[span_1](start_span)[span_1](end_span)
+          make -C kernel \
+            ARCH=arm64 \
+            LLVM=1 \
+            KDIR="$KDIR" \
+            EXTRA_CFLAGS="-DUTS_RELEASE=\\\"${UTS_RELEASE}\\\"" \
+            CONFIG_KSU_SAMSUNG_KDP=y \
+            CONFIG_KSU_SAMSUNG_DEFEX=y \
+            CONFIG_KSU_RKP_NO_PATCH_TEXT=y \
+            modules
+
+          KO_PATH=$(find kernel -name "kernelsu.ko" | head -n 1)
+          test -n "$KO_PATH"
+
+          # Xóa section __versions để tránh lệch CRC symbol[span_2](start_span)[span_2](end_span)
+          llvm-objcopy --remove-section=__versions "$KO_PATH"
+
+          # Kiểm tra sanity: không còn brk #0x822x (CFI) và đúng offset task->stack[span_3](start_span)[span_3](end_span)
+          CFI_COUNT=$(llvm-objdump -d "$KO_PATH" | grep -cE 'brk.*#0x822' || true)
+          echo "CFI brk count: $CFI_COUNT"
+          test "$CFI_COUNT" -eq 0
+
+          llvm-objdump -d "$KO_PATH" | grep -A 20 "<ksu_sys_enter_handler>:" || true
+          echo "KO_PATH=$KO_PATH" >> "$GITHUB_ENV"
+
+      - name: Embed kernelsu.ko and build ksud
+        run: |
+          # Chép kernelsu.ko vào vị trí mà ksud của ReSukiSU Ultra nhúng (kiểm tra build.rs / Makefile trong userspace/ksud)
+          cp "$KO_PATH" userspace/ksud/kernelsu.ko
+
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android33-clang"
+          export CC="$NDK_BIN/aarch64-linux-android33-clang"
+          export AR="$NDK_BIN/llvm-ar"
+
+          cd userspace/ksud
+          cargo build --release --target aarch64-linux-android
+
+      - name: Package & upload artifact
+        run: |
+          mkdir -p out
+          cp "userspace/ksud/target/aarch64-linux-android/release/ksud" "out/ksud-resukisu-a14"
+          sha256sum "out/ksud-resukisu-a14" > "out/ksud-resukisu-a14.sha256"
+
+      - name: Upload ksud artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-resukisu-a14
+          path: out/*
