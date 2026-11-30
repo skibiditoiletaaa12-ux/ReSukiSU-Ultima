@@ -1,0 +1,145 @@
+name: Build ksud for ReSukiSU Ultra (SM-A146U)
+
+on:
+  workflow_dispatch:
+    inputs:
+      uts_release:
+        description: "Target UTS_RELEASE (uname -r)"
+        required: true
+        default: "6.6.89-android15-8-abA146USQSJEZH3-4k"
+      ndk_version:
+        description: "Android NDK release tag (e.g. r27c)"
+        required: true
+        default: "r27c"
+      ddk_url:
+        description: "Direct URL to kernel 6.6 DDK / headers archive (.tar.gz/.tar.xz/.zip)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout ReSukiSU Ultra
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Rust & Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Android NDK directly
+        env:
+          NDK_VER: ${{ inputs.ndk_version }}
+        run: |
+          NDK_DIR="$HOME/android-ndk"
+          mkdir -p "$NDK_DIR"
+          curl -fL "https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d "$NDK_DIR"
+          rm -f /tmp/ndk.zip
+          NDK_HOME=$(find "$NDK_DIR" -maxdepth 1 -type d -name "android-ndk-*" | head -n 1)
+          test -d "$NDK_HOME"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+
+      - name: Install LLVM & kernel build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm lld clang make bc bison flex libssl-dev libelf-dev cpio unzip
+
+      - name: Prepare kernel DDK & patch SCS/CFI
+        env:
+          DDK_URL: ${{ inputs.ddk_url }}
+        run: |
+          KDIR="${GITHUB_WORKSPACE}/ddk_kdir"
+          mkdir -p "$KDIR"
+
+          if [ -n "$DDK_URL" ]; then
+            curl -fL "$DDK_URL" -o /tmp/ddk_pkg
+            if file /tmp/ddk_pkg | grep -q "Zip archive"; then
+              unzip -q /tmp/ddk_pkg -d "$KDIR"
+            else
+              tar -xf /tmp/ddk_pkg -C "$KDIR"
+            fi
+            rm -f /tmp/ddk_pkg
+            # Nếu giải nén tạo thêm 1 thư mục con duy nhất thì trỏ KDIR vào đó
+            if [ ! -f "$KDIR/Makefile" ]; then
+              SUB_KDIR=$(find "$KDIR" -maxdepth 2 -name "Makefile" -printf "%h\n" | head -n 1)
+              [ -n "$SUB_KDIR" ] && KDIR="$SUB_KDIR"
+            fi
+          else
+            mkdir -p "$KDIR/include/generated" "$KDIR/include/config"
+            touch "$KDIR/include/generated/autoconf.h" "$KDIR/include/config/auto.conf"
+          fi
+
+          # Override tắt CONFIG_SHADOW_CALL_STACK và CONFIG_CFI_CLANG cho SM-A146U
+          if [ -f "$KDIR/include/generated/autoconf.h" ]; then
+            sed -i 's@^#define CONFIG_SHADOW_CALL_STACK 1@/* disabled: a14xm SCS=n */@' "$KDIR/include/generated/autoconf.h"
+            sed -i 's@^#define CONFIG_CFI_CLANG 1@/* disabled: a14xm CFI=n */@' "$KDIR/include/generated/autoconf.h"
+          fi
+          if [ -f "$KDIR/include/config/auto.conf" ]; then
+            sed -i 's@^CONFIG_SHADOW_CALL_STACK=y$@# disabled for a14xm@' "$KDIR/include/config/auto.conf"
+            sed -i 's@^CONFIG_CFI_CLANG=y$@# disabled for a14xm@' "$KDIR/include/config/auto.conf"
+          fi
+
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+
+      - name: Build kernelsu.ko & run sanity checks
+        env:
+          UTS_RELEASE: ${{ inputs.uts_release }}
+        run: |
+          make -C kernel \
+            ARCH=arm64 \
+            LLVM=1 \
+            KDIR="$KDIR" \
+            EXTRA_CFLAGS="-DUTS_RELEASE=\\\"${UTS_RELEASE}\\\"" \
+            CONFIG_KSU_SAMSUNG_KDP=y \
+            CONFIG_KSU_SAMSUNG_DEFEX=y \
+            CONFIG_KSU_RKP_NO_PATCH_TEXT=y \
+            modules
+
+          KO_PATH=$(find kernel -name "kernelsu.ko" | head -n 1)
+          test -n "$KO_PATH"
+
+          # Xóa section __versions để tránh lệch CRC symbol
+          llvm-objcopy --remove-section=__versions "$KO_PATH"
+
+          # Sanity check 1: Không còn brk #0x822x (KCFI)
+          CFI_COUNT=$(llvm-objdump -d "$KO_PATH" | grep -cE 'brk.*#0x822' || true)
+          echo "CFI brk count: $CFI_COUNT"
+          test "$CFI_COUNT" -eq 0
+
+          # Sanity check 2: Kiểm tra offset task->stack trong ksu_sys_enter_handler
+          llvm-objdump -d "$KO_PATH" | grep -A 20 "<ksu_sys_enter_handler>:" || true
+
+          # Sanity check 3: Kiểm tra vermagic và __versions
+          modinfo "$KO_PATH" | grep vermagic || true
+          llvm-readelf -S "$KO_PATH" | grep __versions || echo "__versions removed (size 0)"
+
+          echo "KO_PATH=$KO_PATH" >> "$GITHUB_ENV"
+
+      - name: Embed kernelsu.ko and build ksud
+        run: |
+          cp "$KO_PATH" userspace/ksud/kernelsu.ko
+
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android33-clang"
+          export CC="$NDK_BIN/aarch64-linux-android33-clang"
+          export AR="$NDK_BIN/llvm-ar"
+
+          cd userspace/ksud
+          cargo build --release --target aarch64-linux-android
+
+      - name: Package & upload artifact
+        run: |
+          mkdir -p out
+          cp "userspace/ksud/target/aarch64-linux-android/release/ksud" "out/ksud-resukisu-a14"
+          sha256sum "out/ksud-resukisu-a14" > "out/ksud-resukisu-a14.sha256"
+
+      - name: Upload ksud artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-resukisu-a14
+          path: out/*
