@@ -13,7 +13,7 @@ on:
         default: "r27c"
       ddk_url:
         description: "Direct URL to kernel 6.6 DDK / headers archive (.tar.gz/.tar.xz/.zip)"
-        required: true
+        required: false
         default: ""
 
 jobs:
@@ -54,7 +54,7 @@ jobs:
           DDK_URL: ${{ inputs.ddk_url }}
         run: |
           if [ -z "$DDK_URL" ]; then
-            echo "ERROR: Vui lòng nhập link tải gói DDK / kernel headers 6.6 vào ô ddk_url khi chạy workflow!"
+            echo "ERROR: Chưa nhập link gói DDK / kernel headers 6.6 vào ô ddk_url!"
             exit 1
           fi
 
@@ -78,7 +78,6 @@ jobs:
             exit 1
           fi
 
-          # Override tắt CONFIG_SHADOW_CALL_STACK và CONFIG_CFI_CLANG cho SM-A146U
           if [ -f "$KDIR/include/generated/autoconf.h" ]; then
             sed -i 's@^#define CONFIG_SHADOW_CALL_STACK 1@/* disabled: a14xm SCS=n */@' "$KDIR/include/generated/autoconf.h"
             sed -i 's@^#define CONFIG_CFI_CLANG 1@/* disabled: a14xm CFI=n */@' "$KDIR/include/generated/autoconf.h"
@@ -108,18 +107,13 @@ jobs:
           KO_PATH=$(find "${GITHUB_WORKSPACE}/kernel" -name "kernelsu.ko" | head -n 1)
           test -n "$KO_PATH"
 
-          # Xóa section __versions để tránh lệch CRC symbol
           llvm-objcopy --remove-section=__versions "$KO_PATH"
 
-          # Sanity check 1: Không còn brk #0x822x (KCFI)
           CFI_COUNT=$(llvm-objdump -d "$KO_PATH" | grep -cE 'brk.*#0x822' || true)
           echo "CFI brk count: $CFI_COUNT"
           test "$CFI_COUNT" -eq 0
 
-          # Sanity check 2: Kiểm tra offset task->stack trong ksu_sys_enter_handler
           llvm-objdump -d "$KO_PATH" | grep -A 20 "<ksu_sys_enter_handler>:" || true
-
-          # Sanity check 3: Kiểm tra vermagic và __versions
           modinfo "$KO_PATH" | grep vermagic || true
           llvm-readelf -S "$KO_PATH" | grep __versions || echo "__versions removed (size 0)"
 
