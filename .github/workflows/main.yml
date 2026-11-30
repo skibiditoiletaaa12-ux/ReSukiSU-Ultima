@@ -13,7 +13,7 @@ on:
         default: "r27c"
       ddk_url:
         description: "Direct URL to kernel 6.6 DDK / headers archive (.tar.gz/.tar.xz/.zip)"
-        required: false
+        required: true
         default: ""
 
 jobs:
@@ -47,31 +47,35 @@ jobs:
       - name: Install LLVM & kernel build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm lld clang make bc bison flex libssl-dev libelf-dev cpio unzip
+          sudo apt-get install -y llvm lld clang make bc bison flex libssl-dev libelf-dev cpio unzip file
 
       - name: Prepare kernel DDK & patch SCS/CFI
         env:
           DDK_URL: ${{ inputs.ddk_url }}
         run: |
+          if [ -z "$DDK_URL" ]; then
+            echo "ERROR: Vui lòng nhập link tải gói DDK / kernel headers 6.6 vào ô ddk_url khi chạy workflow!"
+            exit 1
+          fi
+
           KDIR="${GITHUB_WORKSPACE}/ddk_kdir"
           mkdir -p "$KDIR"
-
-          if [ -n "$DDK_URL" ]; then
-            curl -fL "$DDK_URL" -o /tmp/ddk_pkg
-            if file /tmp/ddk_pkg | grep -q "Zip archive"; then
-              unzip -q /tmp/ddk_pkg -d "$KDIR"
-            else
-              tar -xf /tmp/ddk_pkg -C "$KDIR"
-            fi
-            rm -f /tmp/ddk_pkg
-            # Nếu giải nén tạo thêm 1 thư mục con duy nhất thì trỏ KDIR vào đó
-            if [ ! -f "$KDIR/Makefile" ]; then
-              SUB_KDIR=$(find "$KDIR" -maxdepth 2 -name "Makefile" -printf "%h\n" | head -n 1)
-              [ -n "$SUB_KDIR" ] && KDIR="$SUB_KDIR"
-            fi
+          curl -fL "$DDK_URL" -o /tmp/ddk_pkg
+          if file /tmp/ddk_pkg | grep -q "Zip archive"; then
+            unzip -q /tmp/ddk_pkg -d "$KDIR"
           else
-            mkdir -p "$KDIR/include/generated" "$KDIR/include/config"
-            touch "$KDIR/include/generated/autoconf.h" "$KDIR/include/config/auto.conf"
+            tar -xf /tmp/ddk_pkg -C "$KDIR"
+          fi
+          rm -f /tmp/ddk_pkg
+
+          if [ ! -f "$KDIR/Makefile" ]; then
+            SUB_KDIR=$(find "$KDIR" -maxdepth 3 -name "Makefile" -printf "%h\n" | head -n 1)
+            [ -n "$SUB_KDIR" ] && KDIR="$SUB_KDIR"
+          fi
+
+          if [ ! -f "$KDIR/Makefile" ]; then
+            echo "ERROR: Không tìm thấy Makefile của kernel trong gói DDK đã giải nén!"
+            exit 1
           fi
 
           # Override tắt CONFIG_SHADOW_CALL_STACK và CONFIG_CFI_CLANG cho SM-A146U
@@ -90,17 +94,18 @@ jobs:
         env:
           UTS_RELEASE: ${{ inputs.uts_release }}
         run: |
-          make -C kernel \
+          make -C "$KDIR" \
+            M="${GITHUB_WORKSPACE}/kernel" \
+            src="${GITHUB_WORKSPACE}/kernel" \
             ARCH=arm64 \
             LLVM=1 \
-            KDIR="$KDIR" \
             EXTRA_CFLAGS="-DUTS_RELEASE=\\\"${UTS_RELEASE}\\\"" \
             CONFIG_KSU_SAMSUNG_KDP=y \
             CONFIG_KSU_SAMSUNG_DEFEX=y \
             CONFIG_KSU_RKP_NO_PATCH_TEXT=y \
-            modules
+            modules -j"$(nproc)"
 
-          KO_PATH=$(find kernel -name "kernelsu.ko" | head -n 1)
+          KO_PATH=$(find "${GITHUB_WORKSPACE}/kernel" -name "kernelsu.ko" | head -n 1)
           test -n "$KO_PATH"
 
           # Xóa section __versions để tránh lệch CRC symbol
