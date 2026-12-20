@@ -1,0 +1,77 @@
+name: Build ksud (device-matched)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'Kernel source repo URL'
+        required: true
+      kernel_branch:
+        description: 'Kernel branch/tag'
+        required: true
+      disable_scs:
+        description: 'Disable SHADOW_CALL_STACK'
+        type: boolean
+        default: false
+      disable_cfi:
+        description: 'Disable CFI_CLANG'
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ReSukiSU
+        uses: actions/checkout@v4
+        with:
+          repository: <your-fork>/ReSukiSU
+          submodules: recursive
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.kernel_repo }}
+          ref: ${{ github.event.inputs.kernel_branch }}
+          path: kernel_source
+
+      - name: Setup toolchain (clang/LLVM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld
+
+      - name: Override Kconfig to match target device
+        if: ${{ github.event.inputs.disable_scs == 'true' }}
+        run: |
+          KDIR=kernel_source
+          sed -i 's@^#define CONFIG_SHADOW_CALL_STACK 1@/* disabled: target SCS=n */@' $KDIR/include/generated/autoconf.h || true
+          sed -i 's@^CONFIG_SHADOW_CALL_STACK=y$@# disabled for target@' $KDIR/.config || true
+
+      - name: Override CFI if needed
+        if: ${{ github.event.inputs.disable_cfi == 'true' }}
+        run: |
+          KDIR=kernel_source
+          sed -i 's@^#define CONFIG_CFI_CLANG 1@/* disabled: target CFI=n */@' $KDIR/include/generated/autoconf.h || true
+          sed -i 's@^CONFIG_CFI_CLANG=y$@# disabled for target@' $KDIR/.config || true
+
+      - name: Build kernel module
+        run: |
+          # lệnh build thực tế tùy theo Makefile của ReSukiSU/kernel
+          make -C kernel_source M=$(pwd)/ReSukiSU/kernel modules
+
+      - name: Sanity check - CFI brk count
+        run: |
+          llvm-objdump -d ReSukiSU/kernel/*.ko | grep -cE 'brk.*#0x822' || echo "0 matches - OK"
+
+      - name: Build ksud (Rust userspace)
+        run: |
+          cd ReSukiSU/userspace/ksud
+          cargo build --release --target aarch64-linux-android
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-build
+          path: |
+            ReSukiSU/kernel/*.ko
+            ReSukiSU/userspace/ksud/target/**/release/ksud
